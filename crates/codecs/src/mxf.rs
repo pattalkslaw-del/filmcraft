@@ -304,52 +304,7 @@ fn cinema_dng_codec(probe: Option<&DngProbe>, dng: &mut Option<DngPictures>, uns
     }
 }
 
-/// Presentation positions of MPEG-2 access units in stored order, from the picture headers:
-/// a picture's `temporal_reference` counts display order within its GOP, and GOPs present in
-/// the order their first pictures are stored. A GOP opens at its GOP header, or, in a stream
-/// that omits them, at an I picture whose reference restarts the count. Pictures that share
-/// a reference (the two fields of one frame) keep their stored order between themselves.
-///
-/// Without GOP headers, an I picture opens a GOP when its reference is not above the highest
-/// one seen in the current GOP: within a GOP every anchor picture (I or P) presents after all
-/// pictures stored before it, so only a restarted count goes back. The second field of a frame
-/// stored as its own access unit shares the first field's reference and never opens a GOP.
-///
-/// `heads` is consumed one access unit at a time, as in [`avc_presentation_order`]. `None`
-/// when some head carries no picture header at all.
-pub fn mpeg2_presentation_order<H: AsRef<[u8]>>(heads: impl IntoIterator<Item = H>) -> Option<Vec<i64>> {
-    let mut keys: Vec<(i64, i64)> = Vec::new();
-    let mut gop = 0i64;
-    let mut max_reference: Option<i64> = None;
-    // The first field of a frame whose second field has not been seen yet: (reference, structure).
-    let mut open_field: Option<(i64, u8)> = None;
-    for h in heads {
-        let au = craft_video::mpeg2::scan_access_unit(h.as_ref());
-        let first = au.pictures.first()?;
-        let reference = first.0.temporal_reference as i64;
-        // picture_structure: 1 top field, 2 bottom field, 3 frame (also when the extension is absent)
-        let structure = first.1.as_ref().map_or(3, |e| e.picture_structure);
-        let field = structure == 1 || structure == 2;
-        let second_field = field && open_field.is_some_and(|(r, s)| r == reference && s != structure);
-        let opens = !second_field && if au.gop.is_some() { !keys.is_empty() } else { au.is_intra() && max_reference.is_some_and(|m| reference <= m) };
-        if opens {
-            gop += 1;
-            max_reference = None;
-        }
-        open_field = if field && !second_field { Some((reference, structure)) } else { None };
-        max_reference = Some(max_reference.map_or(reference, |m| m.max(reference)));
-        keys.push((gop, reference));
-    }
-    let mut stored_by_key: Vec<usize> = (0..keys.len()).collect();
-    stored_by_key.sort_by_key(|&s| keys[s]);
-    let mut pts = vec![0i64; keys.len()];
-    for (d, s) in stored_by_key.into_iter().enumerate() {
-        pts[s] = d as i64;
-    }
-    Some(pts)
-}
-
-/// [`mpeg2_presentation_order`] over the first `cap` bytes of every picture, read lazily one
+/// [`craft_video::mpeg2::presentation_order`] over the first `cap` bytes of every picture, read lazily one
 /// at a time. A failed read is an error; `Ok(None)` means only that a picture header was
 /// unreadable.
 fn mpeg2_order_from_samples(r: &dyn filmcraft_media::ByteReader, samples: &[craft_media::mxf::Sample], cap: usize) -> crate::Result<Option<Vec<i64>>> {
@@ -361,7 +316,7 @@ fn mpeg2_order_from_samples(r: &dyn filmcraft_media::ByteReader, samples: &[craf
             None
         }
     });
-    let order = mpeg2_presentation_order(heads);
+    let order = craft_video::mpeg2::presentation_order(heads);
     match failed {
         Some(e) => Err(e),
         None => Ok(order),
@@ -369,14 +324,14 @@ fn mpeg2_order_from_samples(r: &dyn filmcraft_media::ByteReader, samples: &[craf
 }
 
 /// Bytes read from the front of every picture to find its picture header when the index has
-/// no usable temporal offsets (`mpeg2_presentation_order`), and the longer read for pictures
+/// no usable temporal offsets (`craft_video::mpeg2::presentation_order`), and the longer read for pictures
 /// where that is not enough.
 const MPEG2_ORDER_HEAD: usize = 2 << 10;
 const MPEG2_ORDER_HEAD_MAX: usize = 16 << 10;
 
 /// Presentation positions for an MPEG-2 track whose index carries no usable
 /// temporal offsets, from the picture headers' temporal references
-/// ([`mpeg2_presentation_order`]). `Ok(None)` when the headers cannot be read:
+/// ([`craft_video::mpeg2::presentation_order`]). `Ok(None)` when the headers cannot be read:
 /// the caller keeps stored order. The short head is tried first, the long one
 /// only when some picture header does not fit in it.
 fn mpeg2_bitstream_order(r: &dyn filmcraft_media::ByteReader, samples: &[craft_media::mxf::Sample]) -> crate::Result<Option<Vec<i64>>> {
@@ -425,7 +380,7 @@ fn apply_mpeg2_bitstream_order(
 fn first_gop_closed(r: &dyn filmcraft_media::ByteReader, samples: &[craft_media::mxf::Sample]) -> Option<bool> {
     let key = samples.iter().find(|s| s.key)?;
     let head = filmcraft_media::reader::read_range(r, key.offset, (key.size as usize).min(MPEG2_ORDER_HEAD)).ok()?;
-    match first_gop_closed_in(&head) {
+    match craft_video::mpeg2::scan_access_unit(&head).opens_clean_closed_gop() {
         // The ordering pass retries with the long cap when a picture header
         // lies past the short head; the GOP header in front of it can sit
         // past it too (large sequence-level user data), so retry the same way.
@@ -433,7 +388,7 @@ fn first_gop_closed(r: &dyn filmcraft_media::ByteReader, samples: &[craft_media:
         None if (key.size as usize) <= MPEG2_ORDER_HEAD => None,
         None => {
             let head = filmcraft_media::reader::read_range(r, key.offset, (key.size as usize).min(MPEG2_ORDER_HEAD_MAX)).ok()?;
-            first_gop_closed_in(&head)
+            craft_video::mpeg2::scan_access_unit(&head).opens_clean_closed_gop()
         }
     }
 }
@@ -449,14 +404,6 @@ fn first_slice_is_idr(head: &[u8]) -> Option<bool> {
         Some(1) => Some(false),
         _ => None,
     })
-}
-
-/// The closed-GOP flag in one access-unit head: `Some(true)` only for a clean
-/// closed GOP. A broken link means the leading B pictures' forward reference
-/// is gone, so they stay floored even when the GOP is closed.
-fn first_gop_closed_in(head: &[u8]) -> Option<bool> {
-    let g = craft_video::mpeg2::scan_access_unit(head).gop?;
-    Some(g.closed_gop && !g.broken_link)
 }
 
 /// Presentation start for a track whose order came from the bitstream: the
@@ -897,35 +844,6 @@ mod tests {
         head
     }
 
-    /// [`mpeg2_head`] for one field picture: a picture coding extension with
-    /// `picture_structure` 1 (top) or 2 (bottom) follows the picture header.
-    fn mpeg2_field_head(temporal_reference: u16, coding_type: u8, structure: u8) -> Vec<u8> {
-        let mut head = mpeg2_head(None, temporal_reference, coding_type);
-        head.extend_from_slice(&[0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF0 | structure, 0, 0, 0, 0]);
-        head
-    }
-
-    #[test]
-    fn gops_without_headers_open_at_a_restarted_intra_picture() {
-        // stored I(2) B(0) B(1) I(2) B(0) B(1), no GOP headers: the second I
-        // picture's reference is above the B picture stored just before it,
-        // but not above the GOP's anchor, so it opens the second GOP
-        let heads = [(2, 1), (0, 3), (1, 3), (2, 1), (0, 3), (1, 3)].map(|(r, t)| mpeg2_head(None, r, t));
-        let vpts = mpeg2_presentation_order(heads).expect("synthetic heads carry picture headers");
-        assert_eq!(vpts, [2, 0, 1, 5, 3, 4]);
-    }
-
-    #[test]
-    fn second_field_of_an_intra_frame_stays_in_its_gop() {
-        // field pictures stored one per access unit, two GOPs of I(2) B(0) B(1)
-        // without GOP headers: each frame's two fields share a reference, and
-        // the intra frame's second field must not open a GOP of its own
-        let gop = [(2, 1, 1), (2, 1, 2), (0, 3, 1), (0, 3, 2), (1, 3, 1), (1, 3, 2)];
-        let heads: Vec<Vec<u8>> = gop.iter().chain(gop.iter()).map(|&(r, t, s)| mpeg2_field_head(r, t, s)).collect();
-        let vpts = mpeg2_presentation_order(&heads).expect("synthetic heads carry picture headers");
-        assert_eq!(vpts, [4, 5, 0, 1, 2, 3, 10, 11, 6, 7, 8, 9]);
-    }
-
     #[test]
     fn avc_key_picture_kind_reads_from_its_first_slice() {
         // an IDR key picture keeps its leading pictures (no floor); a non-IDR I picture
@@ -934,19 +852,6 @@ mod tests {
         assert_eq!(first_slice_is_idr(&sei_then(0x65)), Some(true));
         assert_eq!(first_slice_is_idr(&sei_then(0x41)), Some(false));
         assert_eq!(first_slice_is_idr(&[0, 0, 0, 1, 0x67, 0x42, 0, 0x1e]), None);
-    }
-
-    #[test]
-    fn closed_gop_flag_reads_from_the_head() {
-        assert_eq!(first_gop_closed_in(&mpeg2_head(Some(true), 2, 1)), Some(true));
-        assert_eq!(first_gop_closed_in(&mpeg2_head(Some(false), 2, 1)), Some(false));
-        assert_eq!(first_gop_closed_in(&mpeg2_head(None, 2, 1)), None);
-        assert_eq!(first_gop_closed_in(&[]), None);
-        // a broken link floors even a closed GOP: the leading B pictures'
-        // forward reference is gone
-        let mut broken = mpeg2_head(Some(true), 2, 1);
-        broken[7] |= 0x20;
-        assert_eq!(first_gop_closed_in(&broken), Some(false));
     }
 
     #[test]
@@ -987,7 +892,7 @@ mod tests {
         // stored I(2), B(0), B(1): the B pictures present before the key
         // picture, as in the #5004 excerpt, but this GOP is closed, so they
         // predict only from the key picture and stay
-        let vpts = mpeg2_presentation_order([mpeg2_head(Some(true), 2, 1), mpeg2_head(None, 0, 3), mpeg2_head(None, 1, 3)])
+        let vpts = craft_video::mpeg2::presentation_order([mpeg2_head(Some(true), 2, 1), mpeg2_head(None, 0, 3), mpeg2_head(None, 1, 3)])
             .expect("synthetic heads carry picture headers");
         assert_eq!(vpts, [2, 0, 1]);
         let samples = [
