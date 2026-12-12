@@ -374,13 +374,15 @@ fn cinema_dng_codec(probe: Option<&DngProbe>, dng: &mut Option<DngPictures>, uns
 ///
 /// References count modulo 1024: a P picture's is read as the first value at or above the highest
 /// so far, a B picture's as the first value at or below the anchor stored before it, and an I
-/// picture's as the value nearest the highest so far. A stream that runs past 1023 without a GOP
-/// header keeps its order.
+/// picture's as the value nearest the highest so far, so a count that runs on past 1023 keeps
+/// counting. When a GOP runs so long that a picture reads as a reference another picture of the
+/// GOP already holds (other than the two fields of one frame), the references have wrapped past
+/// what they can tell apart: `None`, and the stream keeps its stored order.
 ///
 /// `heads` is consumed one access unit at a time, as in [`avc_presentation_order`]. Each must
 /// reach the end of its first picture's coding extension, which alone says whether the picture is
 /// a field (MPEG-1 has none: the first slice's start code). `None` when a head has no picture
-/// header or stops short of this.
+/// header or stops short of this, or when references wrap as above.
 pub fn mpeg2_presentation_order<H: AsRef<[u8]>>(heads: impl IntoIterator<Item = H>) -> Option<Vec<i64>> {
     let mut pictures: Vec<StoredPicture> = Vec::new();
     // Field pictures, and how many of them complete the one stored just before.
@@ -424,6 +426,8 @@ pub fn mpeg2_presentation_order<H: AsRef<[u8]>>(heads: impl IntoIterator<Item = 
     // The anchor (I or P picture) stored last in this GOP: the B pictures stored after it present
     // before it, and after the anchor stored before it.
     let mut anchor: Option<i64> = None;
+    // How much of each reference this GOP holds: a frame takes all of it, a field half.
+    let mut taken: std::collections::HashMap<i64, u8> = std::collections::HashMap::new();
     for p in &pictures {
         let unwrapped = match (max_reference, anchor) {
             (None, _) => p.reference,
@@ -439,10 +443,16 @@ pub fn mpeg2_presentation_order<H: AsRef<[u8]>>(heads: impl IntoIterator<Item = 
             gop += 1;
             max_reference = None;
             anchor = None;
+            taken.clear();
             p.reference
         } else {
             unwrapped
         };
+        let share = taken.entry(key).or_insert(0);
+        *share += if p.structure == 3 { 2 } else { 1 };
+        if *share > 2 {
+            return None;
+        }
         max_reference = Some(max_reference.map_or(key, |m| m.max(key)));
         if p.coding_type != craft_video::mpeg2::PictureType::B {
             anchor = Some(key);
@@ -510,8 +520,8 @@ const MPEG2_ORDER_HEAD_MAX: usize = 16 << 10;
 
 /// Presentation positions for an MPEG-2 track whose index carries no usable
 /// temporal offsets, from the picture headers' temporal references
-/// ([`mpeg2_presentation_order`]). `Ok(None)` when the headers cannot be read:
-/// the caller keeps stored order. The short head is tried first, the long one
+/// ([`mpeg2_presentation_order`]). `Ok(None)` when the headers cannot be read
+/// or their references wrap: the caller keeps stored order. The short head is tried first, the long one
 /// only when some picture's header and coding extension do not fit in it.
 fn mpeg2_bitstream_order(r: &dyn filmcraft_media::ByteReader, samples: &[craft_media::mxf::Sample]) -> crate::Result<Option<Vec<i64>>> {
     match mpeg2_order_from_samples(r, samples, MPEG2_ORDER_HEAD)? {
@@ -547,7 +557,7 @@ fn apply_mpeg2_bitstream_order(
             Ok(true)
         }
         None => {
-            log::warn!("{name}: no usable temporal offsets and unreadable temporal references: using stored order");
+            log::warn!("{name}: no usable temporal offsets and no usable temporal references: using stored order");
             Ok(false)
         }
     }
@@ -1221,6 +1231,14 @@ mod tests {
     fn references_past_1023_keep_counting() {
         let heads = (0..1030u16).map(|r| mpeg2_head(None, r % 1024, if r == 0 { 1 } else { 2 }));
         assert_eq!(mpeg2_presentation_order(heads), Some((0..1030).collect()));
+    }
+
+    #[test]
+    fn a_gop_whose_references_wrap_keeps_stored_order() {
+        // stored I(0) P(1024) B(1)..B(1023) with no GOP header: the P picture's reference wraps to
+        // the I picture's, so the B pictures cannot be placed and the track keeps stored order
+        let heads = [(0u16, 1u8), (0, 2)].into_iter().chain((1..1024).map(|r| (r, 3))).map(|(r, t)| mpeg2_head(None, r, t));
+        assert_eq!(mpeg2_presentation_order(heads), None);
     }
 
     #[test]
